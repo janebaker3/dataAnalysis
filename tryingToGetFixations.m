@@ -1,6 +1,9 @@
 warning('off','all')
 
 %% --- SELECT TESTS TO RUN ---
+% Change only this line to switch the heatmap, saved groups and agent charts.
+fixationStrategy = 'Central';    % 'Opposite' or 'Central'
+
 validTests = {
     'Raw Data'                  % shows fixations of selected participants for each condition
     'Global Strats Scatter'     % scatter plot comparing each participant's same vs opposite fixation proportion
@@ -8,13 +11,25 @@ validTests = {
     'Global Strats Individual'  % bar graph of same vs opposite fixation proportions for individual participants
     'Central Fixation'          % heatmap grouping participants into central fixation categories
     'Opposite Fixation'         % heatmap grouping participants into opposite fixation categories
+    'Agent Comparisons'         % agentPart and agentTask overall and by fixation strategy
     'Opposite Fixation Means'   % compares average opposite fixation proportion across conditions
     'Local Strats Individual'   % plots individual fixations surrounding a belief switch
     'Grouped Local Strats'      % plots manually categorized local strategies
     };
 
 % Select any combination of tests
-testsToRun = {'Raw Data', 'Global Strats Scatter', 'Opposite Fixation Means'};
+% testsToRun = {'Raw Data', 'Global Strats Scatter', 'Opposite Fixation Means', 'Opposite Fixation'};
+testsToRun = {'Agent Comparisons'};
+
+% Run the selected strategy's existing analysis before plotting the scores.
+runAgentComparisons = ismember('Agent Comparisons', testsToRun);
+if runAgentComparisons
+    fixationStrategy = validatestring(fixationStrategy, {'Opposite', 'Central'});
+    fixationTest = [fixationStrategy ' Fixation'];
+    if ~ismember(fixationTest, testsToRun)
+        testsToRun{end+1} = fixationTest;
+    end
+end
 
 % Check for invalid test names
 unknownTests = setdiff(testsToRun, validTests);
@@ -87,6 +102,18 @@ minValidPct = 50;
 validEyeData = false(numConditions, numParticipants);
 pctValidEyeData = nan(numConditions, numParticipants);
 
+% Keep these scores separate from the model script's workspace variables.
+% Rows are participants, columns are conditions, independent of block order.
+if runAgentComparisons
+    agentComparison = struct();
+    agentComparison.participantIDs = participantIDs;
+    agentComparison.visualFieldRadius = 30;  % pixels, as in the agent script
+    agentComparison.left = 240;
+    agentComparison.right = 1680;
+    agentComparison.agentPart = nan(numParticipants, numConditions);
+    agentComparison.agentTask = nan(numParticipants, numConditions);
+end
+
 % --- Storage for LOCAL analysis (time-series), collected per participant ---
 % indivDataStorage{condIdx, p} = matrix of aligned gaze trials for that
 % participant/condition. Used both for individual plots AND (later, once
@@ -120,6 +147,8 @@ for p = 1:numParticipants
     % Downsampling factor (ms per downsampled sample). Eyetracker samples at 1000Hz (1ms/sample).
     if pid <= 10
         sr = 1000;
+    elseif pid == 35
+        sr = 500; 
     else
         sr = 2000;
     end
@@ -291,6 +320,20 @@ for p = 1:numParticipants
             fprintf('SKIPPING %s, condition %d (%s): only %.1f%% valid eye data (< %d%%)\n', ...
                 pidStr, condIdx, condLabels{condIdx}, pctValid, minValidPct);
             continue;
+        end
+
+        % Score only blocks that passed the same gaze check as the strategies.
+        % Pass pixel gaze with NaNs intact. Score every frame as in the agent script.
+        if runAgentComparisons
+            comparisonBelief = agentBelief(td, filtered, Hval, ...
+                agentComparison.visualFieldRadius, agentComparison.left, ...
+                agentComparison.right, stdHrzVal);
+            comparisonAgentLeft = comparisonBelief(:) < 0;
+            comparisonPartLeft = ([td.keyPressed] == 'F').';
+            comparisonSourceLeft = [td.sourceIsLeft].';
+
+            agentComparison.agentPart(p, condIdx) = mean(comparisonPartLeft == comparisonAgentLeft);
+            agentComparison.agentTask(p, condIdx) = mean(comparisonSourceLeft == comparisonAgentLeft);
         end
 
         % Store for Local Analysis (Event-related alignment around belief shifts)
@@ -1146,4 +1189,139 @@ if ismember('Grouped Local Strats', testsToRun)
 
         % saveas(figL, fullfile(figurePath, [strrep(condLabels{c}, ' ', '') '_Local_Strategies.png']));
     end
+end
+
+%% --- AGENT COMPARISONS BY CONDITION AND FIXATION STRATEGY ---
+if runAgentComparisons
+    % Convert (condition, participant) to the score layout (participant, condition).
+    % A person may be in different groups in different conditions.
+    agentComparison.fixationStrategy = fixationStrategy;
+    if strcmp(fixationStrategy, 'Central')
+        agentGroups = centralFixCategory.';
+        agentColors = centralFixColors;
+        agentComparison.groupLabels = centralFixLabels;
+    else
+        agentGroups = oppositeFixCategory.';
+        agentColors = oppositeFixColors;
+        agentComparison.groupLabels = oppositeFixLabels;
+    end
+    agentIncluded = validEyeData.' & ismember(agentGroups, 1:3) ...
+        & isfinite(agentComparison.agentPart) & isfinite(agentComparison.agentTask);
+    agentGroups(~agentIncluded) = NaN;
+    agentComparison.fixationCategory = agentGroups;
+    if strcmp(fixationStrategy, 'Central')
+        agentComparison.centralFixCategory = agentGroups;
+    else
+        agentComparison.oppositeFixCategory = agentGroups;
+    end
+    agentComparison.condLabels = cell(numConditions, 1);
+    for c = 1:numConditions
+        if isfinite(condStdHrz(c)) && isfinite(condHazard(c))
+            agentComparison.condLabels{c} = sprintf('SD %g, H %g', condStdHrz(c), condHazard(c));
+        else
+            agentComparison.condLabels{c} = sprintf('Condition %d', c);
+        end
+    end
+
+    % Overall means pool individual scores, giving each participant equal weight.
+    % Group columns in the summaries are Low, Moderate, High. Values are proportions.
+    agentComparison.partOverall = plotAgentBars(agentComparison.agentPart, ...
+        agentIncluded, agentComparison.condLabels, ...
+        'Participant-Agent Agreement Across Conditions', ...
+        'Participant Agreement (%)', agentColors(1,:), {'All'});
+    agentComparison.taskByGroup = plotAgentBars(agentComparison.agentTask, ...
+        agentGroups, agentComparison.condLabels, ...
+        ['Agent Accuracy by ' fixationTest ' Group'], ...
+        'Correct Source Decisions (%)', agentColors, agentComparison.groupLabels);
+    agentComparison.partByGroup = plotAgentBars(agentComparison.agentPart, ...
+        agentGroups, agentComparison.condLabels, ...
+        ['Participant-Agent Agreement by ' fixationTest ' Group'], ...
+        'Participant Agreement (%)', agentColors, agentComparison.groupLabels);
+    agentComparison.taskOverall = plotAgentBars(agentComparison.agentTask, ...
+        agentIncluded, agentComparison.condLabels, ...
+        'Agent Accuracy Across Conditions', ...
+        'Correct Source Decisions (%)', agentColors(1,:), {'All'});
+end
+
+function stats = plotAgentBars(scores, groups, labels, heading, yLabel, colors, names)
+    % For overall plots, groups is a logical mask and group 1 includes everyone eligible.
+    nCond = size(scores, 2);
+    nGroups = numel(names);
+    stats.mean = nan(nCond, nGroups);
+    stats.sem = nan(nCond, nGroups);
+    stats.n = zeros(nCond, nGroups);
+
+    % Match the Opposite Fixation Means bar chart and the strategy heatmap.
+    fig = figure('Name', heading, 'NumberTitle', 'off', 'Color', 'w', ...
+        'Units', 'inches', 'Position', [1 1 14 10]);
+    ax = axes('Parent', fig);
+    hold(ax, 'on');
+    spacing = 0.84 / nGroups;
+    width = 0.7;
+    if nGroups > 1
+        width = 0.8 * spacing;
+    end
+
+    for g = 1:nGroups
+        % The same bar centers and the same scores drive all three layers.
+        centers = (1:nCond).' + (g - (nGroups + 1)/2) * spacing;
+        for c = 1:nCond
+            values = scores(groups(:,c) == g, c);
+            n = numel(values);
+            stats.n(c,g) = n;
+            if n > 0
+                stats.mean(c,g) = mean(values);
+            end
+            if n > 1
+                stats.sem(c,g) = std(values) / sqrt(n);
+            end
+        end
+
+        bars(g) = bar(ax, centers, 100*stats.mean(:,g), width, ...
+            'FaceColor', colors(g,:), 'EdgeColor', 'k', 'LineWidth', 1.5);
+
+        for c = 1:nCond
+            x = centers(c);
+            n = stats.n(c,g);
+            text(ax, x, 103, sprintf('n=%d', n), 'HorizontalAlignment', 'center', ...
+                'Color', 'k', 'FontSize', 10);
+            if n == 0, continue; end  % no bar or zero-valued estimate for empty groups
+
+            % The y-axis gives the percent unit for all of the value labels.
+            text(ax, x, 109, sprintf('%.1f', 100*stats.mean(c,g)), ...
+                'HorizontalAlignment', 'center', 'Color', 'k', 'FontWeight', 'bold', 'FontSize', 10);
+
+            % Spread neighboring scores across the bar without changing their heights.
+            % Stepping by the golden ratio keeps the spacing reproducible without RNG calls.
+            values = sort(scores(groups(:,c) == g, c));
+            dx = 0;
+            if n > 1
+                u = linspace(-1, 1, n).';
+                [~, order] = sort(mod((1:n).' * (sqrt(5)-1)/2, 1));
+                u = u(order);
+                dx = width * (0.26*u + 0.12*(2*(u >= 0) - 1));
+            end
+            plot(ax, x + dx, 100*values, 'o', 'MarkerSize', 5, ...
+                'MarkerFaceColor', 'w', 'MarkerEdgeColor', 'k', 'LineWidth', 0.9);
+
+            if n > 1
+                errorbar(ax, x, 100*stats.mean(c,g), 100*stats.sem(c,g), ...
+                    'k', 'LineStyle', 'none', 'LineWidth', 2, 'CapSize', 12);
+            end
+        end
+    end
+
+    set(ax, 'FontSize', 18, 'LineWidth', 1.5, 'TickDir', 'out', ...
+        'XTick', 1:nCond, 'XTickLabel', labels, 'XTickLabelRotation', 20, ...
+        'XLim', [0.5 nCond+0.5], 'YLim', [0 114], 'YTick', 0:20:100);
+    xlabel(ax, 'Condition', 'FontSize', 22, 'FontWeight', 'bold');
+    ylabel(ax, yLabel, 'FontSize', 22, 'FontWeight', 'bold');
+    title(ax, heading, 'FontSize', 23, 'FontWeight', 'bold');
+    subtitle(ax, 'Mean ± SEM (n ≥ 2). Each dot represents one participant.', 'FontSize', 15);
+    if nGroups > 1
+        % The title identifies the strategy. Use the heatmap's short labels.
+        legend(ax, bars, strtok(names), 'FontSize', 16, 'Location', 'northoutside', ...
+            'Orientation', 'horizontal');
+    end
+    grid(ax, 'on');
 end
